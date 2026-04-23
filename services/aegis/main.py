@@ -890,3 +890,34 @@ def disable_principal(
     )
 
     return {"status": "disabled", "principal_id": principal.id}
+
+
+# --- Audit Logs ---
+
+
+@app.get("/v1/audit", response_model=schemas.AuditLogListResponse)
+def list_audit_logs(
+    request: Request,
+    db: Session = Depends(get_db),
+    limit: int = 100,
+) -> schemas.AuditLogListResponse:
+    require_admin(request)
+    
+    logs = db.query(AuditEvent).order_by(AuditEvent.ts.desc()).limit(limit).all()
+
+    return schemas.AuditLogListResponse(
+        logs=[
+            schemas.AuditLogItem(
+                id=log.id,
+                ts=log.ts.isoformat(),
+                principal_id=log.principal_id,
+                event_type=log.event_type,
+                token_jti=log.token_jti,
+                scope=log.scope,
+                resource=log.resource,
+                result=log.result,
+                metadata_json=log.metadata_json,
+            )
+            for log in logs
+        ]
+    )

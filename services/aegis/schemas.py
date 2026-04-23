@@ -138,3 +138,22 @@ class PrincipalListResponse(BaseModel):
 class PolicyUpdateRequest(BaseModel):
     max_scopes: list[str] | None = None
     max_resources: list[str] | None = None
+
+
+# --- Audit management schemas ---
+
+
+class AuditLogItem(BaseModel):
+    id: str
+    ts: str
+    principal_id: str | None = None
+    event_type: str
+    token_jti: str | None = None
+    scope: str | None = None
+    resource: str | None = None
+    result: str
+    metadata_json: dict
+
+
+class AuditLogListResponse(BaseModel):
+    logs: list[AuditLogItem]

@@ -11,5 +11,21 @@ services:
       - aegis-data:/app/data
     restart: unless-stopped
 
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.dev
+    ports:
+      - "3000:3000"
+    environment:
+      - AEGIS_API_URL=http://aegis:8000/v1/:path*
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+      - /app/.next
+    depends_on:
+      - aegis
+    restart: unless-stopped
+
 volumes:
   aegis-data:
