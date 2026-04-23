@@ -32,6 +32,20 @@ alembic upgrade head
 uvicorn services.aegis.main:app --reload
 ```
 
+### Run MCP Server
+
+```bash
+python -m services.aegis.mcp_server
+```
+
+After installing the package, the same server is available as `aegis-mcp`.
+
+The MCP server is intentionally minimal and exposes no secret-value retrieval tool.
+It only supports Charon SSH token workflows:
+
+- `aegis_create_charon_ssh_key`: create a service API key scoped to `ssh.connect` for `host:<server_name>`.
+- `aegis_mint_charon_ssh_token`: mint an `aud=charon` token scoped to `ssh.connect` for `host:<server_name>`.
+
 ### Tests
 
 ```bash
