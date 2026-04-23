@@ -144,6 +144,9 @@ ENV/
 env.bak/
 venv.bak/
 
+# Local helper scripts that may contain tokens
+get_api.sh
+
 # Spyder project settings
 .spyderproject
 .spyproject
