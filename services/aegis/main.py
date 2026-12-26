@@ -1,28 +1,39 @@
 import datetime as dt
+import os
 import uuid
 
 import jwt
 from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt import ExpiredSignatureError, InvalidAudienceError, MissingRequiredClaimError, PyJWTError
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from . import schemas
 from .audit import emit_audit_event
-from .config import get_admin_token, get_signing_key
+from .config import (
+    get_admin_token,
+    get_secrets_backend,
+    get_signing_key,
+    get_sops_default_file,
+    get_sops_store,
+)
 from .db import get_db
-from .models import ApiKey, Principal, RevokedToken, Secret
+from .models import ApiKey, AuditEvent, Principal, RevokedToken, Secret
 from .security import (
     TokenError,
     decrypt_secret,
     encrypt_secret,
     generate_api_key,
+    get_cipher,
     hash_secret,
     mint_token,
     parse_api_key,
     validate_scopes,
     verify_secret,
 )
+from .sops_store import SopsStoreError, format_sops_ref, parse_sops_ref
 
 app = FastAPI(title="Aegis")
 
@@ -41,6 +52,145 @@ async def trace_middleware(request: Request, call_next):
 @app.get("/health")
 def health() -> dict:
     return {"server": "ok"}
+
+
+@app.get("/ready")
+def ready(db: Session = Depends(get_db)):
+    try:
+        db.execute(text("SELECT 1"))
+    except Exception:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"status": "not_ready", "reason": "database_unavailable"},
+        )
+
+    try:
+        backend = get_secrets_backend()
+    except RuntimeError:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"status": "not_ready", "reason": "invalid_secrets_backend"},
+        )
+
+    if backend == "fernet":
+        try:
+            get_cipher()
+        except Exception:
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"status": "not_ready", "backend": backend, "reason": "encryption_key_unavailable"},
+            )
+    elif backend == "sops":
+        try:
+            store = get_sops_store()
+        except RuntimeError:
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"status": "not_ready", "backend": backend, "reason": "sops_store_unconfigured"},
+            )
+        if not store.is_available():
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"status": "not_ready", "backend": backend, "reason": "sops_store_unavailable"},
+            )
+        if store.age_key_file is not None and not (
+            store.age_key_file.is_file() and os.access(store.age_key_file, os.R_OK)
+        ):
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"status": "not_ready", "backend": backend, "reason": "age_key_unreadable"},
+            )
+
+    return {"status": "ready", "backend": backend}
+
+
+def _sops_http_error(exc: SopsStoreError) -> HTTPException:
+    msg = str(exc)
+    if any(
+        marker in msg
+        for marker in ("Invalid relative store path", "Store file must end with", "Path escapes", "Refusing to operate on symlink", "Invalid secret key name", "Secret value must be")
+    ):
+        return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=msg)
+    return HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Secrets backend unavailable")
+
+
+def _store_secret_value(name: str, value: str, *, sops_file: str | None = None) -> str:
+    if get_secrets_backend() == "sops":
+        try:
+            store = get_sops_store()
+            rel_path = (sops_file or get_sops_default_file()).strip()
+            store.set(rel_path, name, value)
+            return format_sops_ref(rel_path, name)
+        except SopsStoreError as exc:
+            raise _sops_http_error(exc) from exc
+        except RuntimeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Secrets backend unavailable",
+            ) from exc
+    return encrypt_secret(value)
+
+
+def _load_secret_value(value_encrypted: str) -> str:
+    try:
+        parsed = parse_sops_ref(value_encrypted)
+    except SopsStoreError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Secrets backend unavailable",
+        ) from exc
+    if parsed is not None:
+        rel_path, key = parsed
+        try:
+            return get_sops_store().get(rel_path, key)
+        except (SopsStoreError, RuntimeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Secrets backend unavailable",
+            ) from exc
+    return decrypt_secret(value_encrypted)
+
+
+def _rotate_secret_value(value_encrypted: str, new_value: str) -> str:
+    try:
+        parsed = parse_sops_ref(value_encrypted)
+    except SopsStoreError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Secrets backend unavailable",
+        ) from exc
+    if parsed is not None:
+        rel_path, key = parsed
+        try:
+            get_sops_store().set(rel_path, key, new_value)
+            return value_encrypted
+        except SopsStoreError as exc:
+            raise _sops_http_error(exc) from exc
+        except RuntimeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Secrets backend unavailable",
+            ) from exc
+    return encrypt_secret(new_value)
+
+
+def _delete_secret_value(value_encrypted: str) -> None:
+    try:
+        parsed = parse_sops_ref(value_encrypted)
+    except SopsStoreError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Secrets backend unavailable",
+        ) from exc
+    if parsed is not None:
+        rel_path, key = parsed
+        try:
+            get_sops_store().delete(rel_path, key)
+        except (SopsStoreError, RuntimeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Secrets backend unavailable",
+            ) from exc
 
 
 def require_admin(request: Request) -> None:
@@ -97,7 +247,7 @@ def _evaluate_token_status(
     principal_id = claims.get("sub")
     if principal_id:
         principal = db.get(Principal, principal_id)
-        if principal and principal.status != "active":
+        if principal is None or principal.status != "active":
             return "disabled_principal"
     key_id = claims.get("key_id")
     if key_id:
@@ -521,7 +671,11 @@ def create_secret(
 
     secret = Secret(
         name=payload.name,
-        value_encrypted=encrypt_secret(payload.value),
+        value_encrypted=_store_secret_value(
+            payload.name,
+            payload.value,
+            sops_file=payload.sops_file,
+        ),
         secret_type=payload.secret_type,
         resource=payload.resource,
         principal_id=admin_principal.id,
@@ -625,7 +779,7 @@ def get_secret(
             )
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Resource mismatch")
 
-    plaintext = decrypt_secret(secret.value_encrypted)
+    plaintext = _load_secret_value(secret.value_encrypted)
 
     access_metadata = {"trace_id": request.state.trace_id, "secret_name": name}
     if not secret.resource:
@@ -661,6 +815,8 @@ def delete_secret(
     if secret is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Secret not found")
 
+    _delete_secret_value(secret.value_encrypted)
+
     secret.status = "deleted"
     secret.updated_at = dt.datetime.now(dt.timezone.utc)
     db.add(secret)
@@ -692,7 +848,7 @@ def rotate_secret(
     if secret is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Secret not found")
 
-    secret.value_encrypted = encrypt_secret(payload.value)
+    secret.value_encrypted = _rotate_secret_value(secret.value_encrypted, payload.value)
     secret.updated_at = dt.datetime.now(dt.timezone.utc)
     db.add(secret)
     db.commit()

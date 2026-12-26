@@ -61,6 +61,7 @@ class SecretCreateRequest(BaseModel):
     value: str
     secret_type: str = "password"  # password, ssh-private-key, api-token
     resource: str | None = None
+    sops_file: str | None = None
 
 
 class SecretCreateResponse(BaseModel):

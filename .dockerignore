@@ -1,0 +1,24 @@
+# Never bake local secrets, databases, or VCS metadata into the image
+.env
+.env.*
+!.env.example
+.git
+.gitignore
+.venv
+venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+.mypy_cache
+*.db
+*.sqlite
+*.sqlite3
+aegis_test*.sh
+get_api.sh
+frontend
+tests
+docs
+README.md
+CLAUDE.md
+AGENTS.md
